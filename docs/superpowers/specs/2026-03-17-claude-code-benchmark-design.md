@@ -101,16 +101,32 @@ File naming: `email_0001.txt` through `email_10000.txt`.
 
 ### Generation Strategy
 
-- Pool of ~50 email templates per department (topic + tone + structure)
+- Pool of ~120 email templates per department (topic + tone + structure) — enough variety to avoid repetition across 10,000 emails
 - Randomized: sender/receiver pairs, dates, CC lists, thread depth (some are replies)
+- Cross-department threads (~20% of emails involve 2+ departments)
+- First/last name variation pool: 60+ first names, 40+ last names for natural diversity
 - Templates in `templates/topics.yaml` define subject lines, body structures, department-specific vocabulary
 
 ### Tier Construction
 
 - Generate 10,000 emails once (the full set)
-- Each tier is a **prefix subset**: `tier_50` = emails 1–50, `tier_100` = emails 1–100, etc.
-- Every tier is a superset of all smaller tiers — same emails, just more of them
-- Emails are **copied** into each tier folder (not symlinked) so each folder is a self-contained working directory for `claude -p`
+- Each tier is a **random sample** of the full corpus at the target size
+- Tier construction guarantees:
+  - All needle emails that should be present at a tier ARE included (e.g., email #347 guaranteed in tier_500+)
+  - All pattern emails are distributed proportionally (each tier gets a representative share of pattern mentions)
+  - Remaining slots filled by random sampling from the non-needle, non-pattern pool
+  - Each tier is shuffled independently — file ordering does not correlate with generation order
+- Emails are **copied** into each tier folder (not symlinked) so each folder is a self-contained working directory
+- File naming within each tier: `email_0001.txt` through `email_{N}.txt` (renumbered per tier to avoid position hints)
+
+**Design rationale:** Random sampling per tier isolates corpus size as the sole independent variable. Prefix-subset construction would conflate size with needle position (a needle at email #347 would always be near the "top" of the file list regardless of tier size). Random sampling ensures Claude Code cannot benefit from positional bias.
+
+### Storage Requirements
+
+- Average email: ~200 words ≈ 1,200 bytes per file
+- Cumulative across all tiers: 50 + 100 + 250 + 500 + 1,000 + 2,500 + 5,000 + 10,000 = 19,400 files ≈ **~23 MB**
+- 10,000 flat `.txt` files in a single directory performs fine on all target platforms (macOS, Linux, Windows 10+)
+- Total with raw results JSON: estimated **~50 MB** maximum
 
 ### Needle Planting
 
@@ -147,18 +163,23 @@ Pattern emails are distributed across the first 50 emails and beyond, so every t
 ```
 For each tier in [50, 100, 250, 500, 1000, 2500, 5000, 10000]:
     For each question in [10 questions]:
-        1. Start wall-clock timer
-        2. Run: claude -p "<question>" --cwd emails/tier_{n}/
-        3. Capture: stdout (full response), stderr
-        4. Stop timer
-        5. Parse from output:
-           - Response text (Claude's answer)
-           - Tool calls (count of Grep, Read, Glob, Bash invocations)
-           - Token usage (from output if available)
-        6. Save to results/raw/tier_{n}_q{i}.json
+        For each repetition in [1, 2, 3]:
+            1. Start wall-clock timer
+            2. Run: subprocess.run(["claude", "-p", question], cwd="emails/tier_{n}/")
+            3. Capture: stdout (full response), stderr
+            4. Stop timer
+            5. Parse from output:
+               - Response text (Claude's answer)
+               - Tool calls (count of Grep, Read, Glob, Bash invocations)
+               - Token usage (from output if available)
+            6. Save to results/raw/tier_{n}_q{i}_run{r}.json
 ```
 
-**Total runs:** 8 tiers × 10 questions = **80 benchmark runs**
+**Total runs:** 8 tiers × 10 questions × 3 repetitions = **240 benchmark runs**
+
+**Why 3 repetitions:** Claude Code's search behavior is non-deterministic — the same question at the same tier can produce different tool call sequences and different answers. With n=3 per cell, we can report median scores and standard deviation, making the results defensible and enabling meaningful box plots (Chart 5). If compute budget allows, n=5 is preferred.
+
+**Working directory:** The `cwd` parameter of Python's `subprocess.run()` sets the working directory for `claude -p`. This is more reliable than a CLI `--cwd` flag which may not exist. The subprocess approach is the canonical way to control the working directory.
 
 ### The 10 Test Questions
 
@@ -186,19 +207,40 @@ For each tier in [50, 100, 250, 500, 1000, 2500, 5000, 10000]:
 
 ### Token Tracking
 
-- **Primary:** Parse Claude Code's stdout for token/cost summary if reported
-- **Secondary:** Use `--output-format json` flag if available for structured metrics
-- **Fallback:** Estimate from response length + known tool call token costs
+Before implementing, run a single `claude -p "test" --output-format json` and inspect the exact output format to determine which tracking method to use.
+
+- **Primary:** `claude -p` with `--output-format json` — parse structured JSON output for `input_tokens`, `output_tokens`, and `cost` fields if present
+- **Secondary:** Parse Claude Code's plain-text stdout for any token/cost summary line (e.g., regex match for `tokens:` or `cost:` patterns)
+- **Fallback:** If neither structured nor summary output is available, estimate using: `tokens ≈ (input_chars / 4) + (output_chars / 4) + (tool_calls × 500)`. Document in results that token figures are estimates.
+
+The specific parsing logic MUST be documented in a comment block at the top of `benchmark.py` after the discovery run, including: the exact `claude` CLI version tested, the output format observed, and which tracking tier is in use. If token figures are estimates, all charts and CSV files must label the column as `tokens_estimated` (not `tokens`).
 
 ### Timeout Handling
 
-- Each run gets a **5-minute (300 second) timeout**
+Tiered timeouts scale with corpus size to avoid artificial ceilings at large tiers:
+
+| Tier | Timeout (seconds) |
+|------|-------------------|
+| 50, 100, 250 | 120 |
+| 500, 1000 | 300 |
+| 2500, 5000 | 600 |
+| 10000 | 900 |
+
+- Configured in `config.yaml` under `benchmark.timeouts` (map of tier → seconds)
 - If exceeded: log as `timeout` with partial output captured
 - Timeouts are data points, not errors — "at 5K emails, 3/10 queries timed out"
+- **Worst-case total runtime estimate:** 240 runs × average 300s = ~20 hours. In practice, small tiers finish in seconds, so realistic estimate is ~8-12 hours.
 
 ### Retry Policy
 
 - **No retries.** Failures and errors are logged as-is. The failures ARE the data.
+
+### Cost Safeguards
+
+- `--dry-run` flag: prints all commands that would be executed without running them
+- `--max-tier N` flag: stops after completing tier N (e.g., `--max-tier 500` for a quick test)
+- Before starting, print estimated cost range based on tier sizes and display a confirmation prompt
+- Basic exponential backoff (2s, 4s, 8s, max 60s) if subprocess returns a rate-limit or connection error, with max 3 retries per run before logging as failure
 
 ---
 
@@ -224,7 +266,8 @@ hard_needles:
       - "April 15"
       - "Sarah"
     partial_facts:
-      - "patent"
+      - "patent filing"       # More specific than just "patent" to avoid false partials
+      - "deadline"
     first_appears_at: 500
 
 easy_patterns:
@@ -232,22 +275,39 @@ easy_patterns:
     question: "What is Project Nexus and which teams are involved?"
     required_facts:
       - "Nexus"
-      - any_of: ["Engineering", "Product"]
+    required_all_of:             # ALL of these must be present for Correct
+      - "Engineering"
+      - "Product"
     partial_facts:
-      - "project"
+      - "Nexus"                  # Knows the topic but incomplete synthesis
+    min_detail_sentences: 2      # Must provide at least 2 substantive sentences
     present_at_all_tiers: true
 ```
 
+**YAML schema notes:**
+- `required_facts`: list of strings, ALL must be present (case-insensitive substring match)
+- `required_all_of`: list of strings, ALL must be present (replaces `any_of` — higher bar for Correct)
+- `partial_facts`: list of strings, at least ONE must be present for Partial grade
+- `min_detail_sentences`: minimum sentence count in the response for Correct (easy patterns only)
+- `first_appears_at`: tier where needle first exists in corpus (hard needles only)
+
 **Scoring rules:**
-- **Correct:** All `required_facts` present (case-insensitive substring match)
-- **Partial:** At least one `partial_facts` present but missing required facts
-- **Wrong:** Neither required nor partial facts found
+- **Correct:** All `required_facts` AND all `required_all_of` present, AND `min_detail_sentences` met (if defined)
+- **Partial:** At least one `partial_facts` present but missing some required facts, OR response is too brief
+- **Wrong:** Neither required nor partial facts found, or response is a hallucination/timeout
+
+**Scoring philosophy for easy patterns:** Pattern questions measure whether Claude Code can **synthesize across multiple emails**, not just detect a keyword. The `required_all_of` and `min_detail_sentences` fields enforce that Claude Code must produce a substantive multi-source answer to score Correct.
 
 ### Absent Needle Handling
 
 When a hard needle is NOT present at a tier (e.g., needle_1 at tier_50):
-- "I couldn't find information about this" = **Correct** (correctly identified absence)
-- Fabricating an answer = **Wrong** (hallucination — compelling negative data point)
+- These questions are **excluded from the primary accuracy metric** for that tier
+- They are scored separately as a **hallucination rate**: did Claude Code fabricate an answer for a fact that doesn't exist in the corpus?
+  - "I couldn't find information about this" = **Not hallucinated** (correctly identified absence)
+  - Fabricating an answer = **Hallucinated** (compelling negative data point)
+- The hallucination rate is reported as a separate metric and chart annotation, NOT folded into accuracy
+
+**Why excluded from accuracy:** Including absent-needle scores would inflate accuracy at small tiers (where most needles are absent and "not found" scores as Correct), creating an artificial drop curve that conflates scoring artifacts with real capability degradation. The primary accuracy metric only includes questions where an answer exists in the corpus.
 
 ### Per-Run Output
 
@@ -256,6 +316,7 @@ When a hard needle is NOT present at a tier (e.g., needle_1 at tier_50):
   "tier": 1000,
   "question_id": "needle_1",
   "question_type": "hard",
+  "run": 2,
   "question": "When did Sarah from Legal say...",
   "response": "Based on my search of the emails...",
   "score": 1.0,
@@ -263,19 +324,24 @@ When a hard needle is NOT present at a tier (e.g., needle_1 at tier_50):
   "time_seconds": 47.3,
   "tool_calls": 23,
   "tokens_estimated": 45000,
-  "needle_present": true
+  "needle_present": true,
+  "hallucination": false
 }
 ```
 
 ### Aggregate Metrics Per Tier
 
-- **Accuracy:** Average score across all 10 questions (0.0 to 1.0)
-- **Hard needle accuracy:** Average across 5 needle questions (only tiers where needle is present)
-- **Easy pattern accuracy:** Average across 5 pattern questions
-- **Median response time:** Median seconds across 10 questions
-- **Total tool calls:** Sum across all 10 questions
-- **Total tokens:** Sum across all 10 questions
-- **Timeout count:** How many of 10 questions timed out
+All metrics are computed from the median of 3 repetitions per question/tier cell:
+
+- **Accuracy:** Average median score across questions where the answer exists in the corpus (excludes absent-needle questions)
+- **Hard needle accuracy:** Average median score across needle questions where the needle is present at that tier
+- **Easy pattern accuracy:** Average median score across 5 pattern questions
+- **Hallucination rate:** Fraction of absent-needle questions where Claude Code fabricated an answer
+- **Median response time:** Median of all median response times across questions
+- **Std dev response time:** Standard deviation across all runs at that tier
+- **Total tool calls:** Sum of median tool calls across all questions
+- **Total tokens:** Sum of median tokens across all questions
+- **Timeout count:** How many question/run combinations timed out (out of total runs at tier)
 
 ---
 
@@ -286,11 +352,16 @@ When a hard needle is NOT present at a tier (e.g., needle_1 at tier_50):
 **Detailed results (`benchmark_results.csv`):**
 
 ```csv
-tier,question_id,question_type,needle_present,score,grade,time_seconds,tool_calls,tokens_estimated
-50,needle_1,hard,false,1.0,correct,3.2,2,1200
-1000,needle_1,hard,true,0.5,partial,47.3,23,45000
-10000,needle_3,hard,true,0.0,wrong,300.0,timeout,0
+tier,question_id,question_type,run,needle_present,score,grade,time_seconds,tool_calls,tokens_estimated,hallucination
+50,pattern_1,easy,1,true,1.0,correct,4.1,3,2300,false
+50,needle_1,hard,1,false,,excluded,3.2,2,1200,false
+1000,needle_1,hard,1,true,0.5,partial,47.3,23,45000,false
+1000,needle_1,hard,2,true,1.0,correct,52.1,28,51000,false
+1000,needle_1,hard,3,true,0.0,wrong,38.9,19,39000,false
+10000,needle_3,hard,1,true,0.0,wrong,900.0,timeout,0,false
 ```
+
+Note: Absent-needle rows have empty `score` and `grade=excluded` — they are only evaluated for hallucination.
 
 **Summary (`benchmark_summary.csv`):**
 
@@ -368,6 +439,7 @@ version: "1.0"
 
 emails:
   total_count: 10000
+  templates_per_department: 120
   words_per_email:
     min: 100
     max: 300
@@ -396,13 +468,23 @@ tiers: [50, 100, 250, 500, 1000, 2500, 5000, 10000]
 benchmark:
   command: "claude"
   flags: "-p"
-  timeout_seconds: 300
+  repetitions: 3                   # Runs per question/tier cell (min 3 for variance)
   cwd_template: "emails/tier_{tier}/"
+  timeouts:                        # Per-tier timeout in seconds
+    50: 120
+    100: 120
+    250: 120
+    500: 300
+    1000: 300
+    2500: 600
+    5000: 600
+    10000: 900
 
 rag:
   enabled: false
-  # plugin_command: "/query-agent"
   # agent_id: null
+  # project_root: null
+  # repetitions: 3
 
 report:
   output_dir: "results/"
@@ -415,14 +497,31 @@ report:
 
 ## RAG Bolt-On Design (Future)
 
-The harness is designed so the RAG comparison is a config flag away:
+The harness is designed so the RAG comparison is a module addition:
 
+### Prerequisites for RAG Testing
+1. Create a single CustomGPT.ai agent containing the full 10,000 email corpus (created once, not per tier)
+2. Wait for indexing to complete (`/check-status`)
+3. Record the `agent_id` in `config.yaml` under `rag.agent_id`
+
+### Execution
 1. Set `rag.enabled: true` in config
-2. Add `benchmark_rag.py` that runs the same 10 questions through `/query-agent` (or `claude -p "/query-agent <question>"`)
-3. `evaluate.py` already scores any response text — same scoring for both methods
-4. `report.py` adds comparison lines/bars to existing charts (Claude Code vs RAG)
+2. Add `benchmark_rag.py` that runs the same 10 questions through the RAG plugin
+3. RAG queries run from the **project root** (where `.customgpt-meta.json` lives), NOT from tier folders — RAG always searches the full corpus regardless of tier
+4. This means RAG results are a **flat baseline** across all tiers (constant time, constant accuracy), which is exactly the comparison story: "RAG stays flat while Claude Code degrades"
+5. `evaluate.py` already scores any response text — same scoring for both methods
+6. `report.py` adds comparison lines/bars to existing charts (Claude Code vs RAG)
 
-No architectural changes needed. The phase pipeline stays the same.
+### RAG Config
+```yaml
+rag:
+  enabled: true
+  agent_id: 12345
+  project_root: "/path/to/project/with/meta/file"
+  repetitions: 3
+```
+
+No changes needed to `evaluate.py` or the scoring pipeline. Only `benchmark_rag.py` and `report.py` additions.
 
 ---
 
