@@ -246,6 +246,8 @@ def main():
                         help="Max tool-use turns per query")
     parser.add_argument("--dry-run", action="store_true",
                         help="Print commands without executing")
+    parser.add_argument("--min-tier", type=int, default=None,
+                        help="Start from this tier size (skip smaller tiers)")
     parser.add_argument("--max-tier", type=int, default=None,
                         help="Stop after this tier size")
     parser.add_argument("--yes", "-y", action="store_true",
@@ -259,6 +261,8 @@ def main():
     output_dir = Path("results/raw")
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.min_tier:
+        tiers = [t for t in tiers if t >= args.min_tier]
     if args.max_tier:
         tiers = [t for t in tiers if t <= args.max_tier]
 
