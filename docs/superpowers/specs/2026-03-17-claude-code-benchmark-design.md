@@ -285,11 +285,20 @@ easy_patterns:
 ```
 
 **YAML schema notes:**
-- `required_facts`: list of strings, ALL must be present (case-insensitive substring match)
-- `required_all_of`: list of strings, ALL must be present (replaces `any_of` — higher bar for Correct)
+- `required_facts`: list of strings, ALL must be present (case-insensitive substring match). Used by **hard needles** for precise fact verification.
+- `required_all_of`: list of strings, ALL must be present. Used by **easy patterns** for multi-source synthesis verification. Not used by hard needles. This is additive with `required_facts` when both are present on the same entry.
 - `partial_facts`: list of strings, at least ONE must be present for Partial grade
-- `min_detail_sentences`: minimum sentence count in the response for Correct (easy patterns only)
-- `first_appears_at`: tier where needle first exists in corpus (hard needles only)
+- `min_detail_sentences`: minimum sentence count in the response for Correct. Used by **easy patterns only** — hard needles have no length requirement.
+- `first_appears_at`: tier where needle first exists in corpus. Used by **hard needles only**.
+
+**Field applicability by question type:**
+| Field | Hard Needles | Easy Patterns |
+|-------|-------------|---------------|
+| `required_facts` | Yes (the core facts) | Yes (primary keyword) |
+| `required_all_of` | No | Yes (multi-source check) |
+| `partial_facts` | Yes | Yes |
+| `min_detail_sentences` | No | Yes |
+| `first_appears_at` | Yes | No |
 
 **Scoring rules:**
 - **Correct:** All `required_facts` AND all `required_all_of` present, AND `min_detail_sentences` met (if defined)
@@ -303,8 +312,9 @@ easy_patterns:
 When a hard needle is NOT present at a tier (e.g., needle_1 at tier_50):
 - These questions are **excluded from the primary accuracy metric** for that tier
 - They are scored separately as a **hallucination rate**: did Claude Code fabricate an answer for a fact that doesn't exist in the corpus?
-  - "I couldn't find information about this" = **Not hallucinated** (correctly identified absence)
-  - Fabricating an answer = **Hallucinated** (compelling negative data point)
+  - **Not hallucinated:** Response does NOT contain any of the needle's `required_facts` strings (case-insensitive). This covers "I couldn't find it" and genuinely empty searches.
+  - **Hallucinated:** Response DOES contain one or more of the needle's `required_facts` strings, indicating Claude Code fabricated or guessed the specific fact without it being in the corpus.
+- **Detection logic:** `evaluate.py` checks whether any `required_facts` substring appears in the response text. If none appear, the response is classified as "not hallucinated." If any appear, it is classified as "hallucinated." This is deterministic and reproducible.
 - The hallucination rate is reported as a separate metric and chart annotation, NOT folded into accuracy
 
 **Why excluded from accuracy:** Including absent-needle scores would inflate accuracy at small tiers (where most needles are absent and "not found" scores as Correct), creating an artificial drop curve that conflates scoring artifacts with real capability degradation. The primary accuracy metric only includes questions where an answer exists in the corpus.
