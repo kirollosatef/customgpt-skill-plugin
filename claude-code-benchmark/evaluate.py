@@ -191,12 +191,15 @@ def main():
         gt_entry = gt_index.get(qid, {})
         needle_present = is_needle_present(gt_entry, tier)
 
-        score, grade = score_response(response, gt_entry, question_type=qtype)
-
-        # Hallucination only meaningful when needle is absent
+        # Absent-needle questions are excluded from accuracy scoring
+        # and only evaluated for hallucination
         hallucinated = False
         if not needle_present:
             hallucinated = detect_hallucination(response, gt_entry)
+            score = None
+            grade = "excluded"
+        else:
+            score, grade = score_response(response, gt_entry, question_type=qtype)
 
         # Timeout detection: timed_out flag OR time >= 95% of tier timeout
         tier_timeout = timeouts.get(tier, timeouts.get(str(tier), 300))
