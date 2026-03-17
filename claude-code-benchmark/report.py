@@ -202,7 +202,7 @@ def generate_response_time_dist_chart(
 
     bp = ax.boxplot(
         data_groups,
-        labels=labels,
+        tick_labels=labels,
         patch_artist=True,
         medianprops=dict(color="#1F2937", linewidth=2),
     )
