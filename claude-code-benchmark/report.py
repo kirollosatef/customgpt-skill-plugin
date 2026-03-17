@@ -163,7 +163,7 @@ def generate_tool_calls_chart(
     amber = "#F59E0B"
     fig, ax = plt.subplots(figsize=(9, 5))
     labels = [str(t) for t in summary["tier"]]
-    ax.bar(labels, summary["total_tool_calls"], color=amber, edgecolor="white", linewidth=0.5)
+    ax.bar(labels, summary["total_turns"], color=amber, edgecolor="white", linewidth=0.5)
 
     ax.set_xlabel("Tier (email count)")
     ax.set_ylabel("Total Tool Calls")
@@ -234,18 +234,20 @@ def generate_scorecard_chart(
 
     rows = []
     for _, row in summary.iterrows():
+        cost = row.get("total_cost_usd", 0)
         rows.append(
             [
                 f"{int(row['tier']):,}",
                 f"{acc_pct[row.name]:.1f}%",
                 f"{row['median_time_seconds']:.1f}s",
                 f"{int(row['total_tokens']):,}",
-                f"{int(row['total_tool_calls']):,}",
+                f"{int(row['total_turns']):,}",
+                f"${cost:.2f}" if cost else "$0.00",
                 f"{int(row['timeout_count'])}",
             ]
         )
 
-    col_labels = ["Emails", "Accuracy", "Median Time", "Total Tokens", "Tool Calls", "Timeouts"]
+    col_labels = ["Emails", "Accuracy", "Median Time", "Total Tokens", "Turns", "Cost", "Timeouts"]
 
     n_rows = len(rows)
     n_cols = len(col_labels)

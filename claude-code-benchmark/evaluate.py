@@ -216,8 +216,12 @@ def main():
             "hallucinated": hallucinated,
             "timed_out": timed_out,
             "time_seconds": r.get("time_seconds", 0),
-            "tool_calls": r.get("tool_calls", 0),
-            "tokens_estimated": r.get("tokens_estimated", 0),
+            "num_turns": r.get("num_turns", r.get("tool_calls", 0)),
+            "total_tokens": r.get("total_tokens", r.get("tokens_estimated", 0)),
+            "cost_usd": r.get("cost_usd", 0),
+            "input_tokens": r.get("input_tokens", 0),
+            "output_tokens": r.get("output_tokens", 0),
+            "model": r.get("model", ""),
             "error": r.get("error") or "",
         })
 
@@ -226,7 +230,8 @@ def main():
     fieldnames = [
         "tier", "question_id", "question_type", "run",
         "score", "grade", "needle_present", "hallucinated",
-        "timed_out", "time_seconds", "tool_calls", "tokens_estimated", "error",
+        "timed_out", "time_seconds", "num_turns", "total_tokens",
+        "cost_usd", "input_tokens", "output_tokens", "model", "error",
     ]
     with open(results_csv, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -279,23 +284,28 @@ def main():
         median_time = statistics.median(times) if times else float("nan")
         std_time = statistics.stdev(times) if len(times) > 1 else 0.0
 
-        # --- Tool calls and tokens: sum of per-question medians ---
-        by_q_calls: dict[str, list[int]] = {}
-        by_q_tokens: dict[str, list[int]] = {}
+        # --- Turns, tokens, cost: sum of per-question medians ---
+        by_q_turns: dict[str, list] = {}
+        by_q_tokens: dict[str, list] = {}
+        by_q_cost: dict[str, list] = {}
         for r in tier_rows:
-            by_q_calls.setdefault(r["question_id"], []).append(r["tool_calls"])
-            by_q_tokens.setdefault(r["question_id"], []).append(r["tokens_estimated"])
+            by_q_turns.setdefault(r["question_id"], []).append(r["num_turns"])
+            by_q_tokens.setdefault(r["question_id"], []).append(r["total_tokens"])
+            by_q_cost.setdefault(r["question_id"], []).append(r["cost_usd"])
 
-        total_tool_calls = sum(
-            statistics.median(v) for v in by_q_calls.values()
+        total_turns = sum(
+            statistics.median(v) for v in by_q_turns.values()
         )
         total_tokens = sum(
             statistics.median(v) for v in by_q_tokens.values()
         )
+        total_cost = sum(
+            statistics.median(v) for v in by_q_cost.values()
+        )
 
-        # --- Timeout count: timed_out rows that also have grade=="wrong" ---
+        # --- Timeout count ---
         timeout_count = sum(
-            1 for r in tier_rows if r["grade"] == "wrong" and r["timed_out"]
+            1 for r in tier_rows if r.get("timed_out", False)
         )
 
         summary_rows.append({
@@ -306,8 +316,9 @@ def main():
             "hallucination_rate": round(hallucination_rate, 4) if hallucination_rate == hallucination_rate else "",
             "median_time_seconds": round(median_time, 2) if median_time == median_time else "",
             "std_time_seconds": round(std_time, 2),
-            "total_tool_calls": round(total_tool_calls, 1),
+            "total_turns": round(total_turns, 1),
             "total_tokens": round(total_tokens, 1),
+            "total_cost_usd": round(total_cost, 4),
             "timeout_count": timeout_count,
         })
 
@@ -315,7 +326,7 @@ def main():
     summary_fieldnames = [
         "tier", "accuracy", "hard_needle_accuracy", "easy_pattern_accuracy",
         "hallucination_rate", "median_time_seconds", "std_time_seconds",
-        "total_tool_calls", "total_tokens", "timeout_count",
+        "total_turns", "total_tokens", "total_cost_usd", "timeout_count",
     ]
     with open(summary_csv, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=summary_fieldnames)

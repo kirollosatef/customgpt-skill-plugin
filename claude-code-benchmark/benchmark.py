@@ -1,13 +1,16 @@
 """Phase 2: Run claude -p at each tier and capture metrics.
 
 TOKEN TRACKING:
-Uses --output-format json to get structured output from Claude Code CLI.
-The JSON response contains the result text. Token counts are estimated from
-the response length since claude -p does not expose token usage directly.
+Uses --output-format json which returns structured data including:
+  - result: the response text
+  - total_cost_usd: exact dollar cost
+  - num_turns: number of tool-use turns (our tool call metric)
+  - usage.input_tokens, output_tokens, cache tokens
+  - duration_ms: server-side API time
+  - modelUsage: per-model token/cost breakdown
 
 MODEL CONTROL:
 Use --model flag to pin a specific model (e.g., sonnet, opus).
-This is critical for benchmark reproducibility.
 """
 
 import argparse
@@ -53,90 +56,76 @@ def get_timeout(tier, config):
     return timeouts.get(tier, timeouts.get(str(tier), 300))
 
 
-def parse_json_response(stdout):
-    """Parse structured JSON output from claude -p --output-format json.
+def parse_claude_json(stdout):
+    """Parse the JSON output from claude -p --output-format json.
 
-    Returns dict with 'result' (response text) and any other fields.
-    Falls back to treating stdout as plain text if JSON parsing fails.
+    Returns a dict with all extracted metrics. The JSON schema includes:
+    {
+      "type": "result",
+      "result": "response text",
+      "duration_ms": 8763,
+      "num_turns": 2,
+      "total_cost_usd": 0.131,
+      "usage": {
+        "input_tokens": 3,
+        "cache_creation_input_tokens": 32226,
+        "cache_read_input_tokens": 28374,
+        "output_tokens": 173
+      },
+      "modelUsage": { ... }
+    }
     """
     try:
         data = json.loads(stdout)
+        usage = data.get("usage", {})
+
+        input_tokens = usage.get("input_tokens", 0)
+        cache_creation = usage.get("cache_creation_input_tokens", 0)
+        cache_read = usage.get("cache_read_input_tokens", 0)
+        output_tokens = usage.get("output_tokens", 0)
+        total_tokens = input_tokens + cache_creation + cache_read + output_tokens
+
         return {
-            "response": data.get("result", data.get("content", stdout)),
+            "response": data.get("result", ""),
+            "num_turns": data.get("num_turns", 0),
+            "cost_usd": data.get("total_cost_usd", 0),
+            "duration_api_ms": data.get("duration_api_ms", 0),
+            "duration_ms": data.get("duration_ms", 0),
+            "input_tokens": input_tokens,
+            "cache_creation_tokens": cache_creation,
+            "cache_read_tokens": cache_read,
+            "output_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "stop_reason": data.get("stop_reason", ""),
+            "model": _extract_model(data),
+            "is_error": data.get("is_error", False),
             "raw_json": data,
         }
     except (json.JSONDecodeError, TypeError):
         return {
             "response": stdout,
+            "num_turns": 0,
+            "cost_usd": 0,
+            "duration_api_ms": 0,
+            "duration_ms": 0,
+            "input_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "stop_reason": "",
+            "model": "unknown",
+            "is_error": False,
             "raw_json": None,
         }
 
 
-def extract_tool_calls_from_json(raw_json):
-    """Extract tool call count from structured JSON if available."""
-    if not raw_json:
-        return 0
-
-    # Check common fields that might contain tool usage info
-    tool_count = 0
-
-    # If the JSON has a 'tool_uses' or 'tools' field
-    if isinstance(raw_json, dict):
-        tool_count = raw_json.get("num_tool_uses", 0)
-        if not tool_count and "tool_uses" in raw_json:
-            tool_count = len(raw_json["tool_uses"])
-        if not tool_count and "stats" in raw_json:
-            stats = raw_json["stats"]
-            if isinstance(stats, dict):
-                tool_count = stats.get("tool_calls", 0)
-
-    return tool_count
-
-
-def extract_tokens_from_json(raw_json):
-    """Extract token counts from structured JSON if available."""
-    if not raw_json or not isinstance(raw_json, dict):
-        return None
-
-    # Check for direct token fields
-    input_tokens = raw_json.get("input_tokens", 0)
-    output_tokens = raw_json.get("output_tokens", 0)
-    if input_tokens or output_tokens:
-        return input_tokens + output_tokens
-
-    # Check nested usage/stats
-    for key in ("usage", "stats", "metadata"):
-        nested = raw_json.get(key, {})
-        if isinstance(nested, dict):
-            inp = nested.get("input_tokens", 0)
-            out = nested.get("output_tokens", 0)
-            total = nested.get("total_tokens", 0)
-            if total:
-                return total
-            if inp or out:
-                return inp + out
-
-    return None
-
-
-def estimate_tokens(response_text, tool_calls):
-    """Fallback token estimation when structured data unavailable.
-
-    Formula: (response_chars / 4) + (tool_calls * 500) + base_overhead
-    The base_overhead accounts for the input (file reads, system prompt).
-    """
-    base_overhead = 2000  # Minimum for system prompt + small context
-    return base_overhead + (len(response_text) // 4) + (tool_calls * 500)
-
-
-def parse_tool_calls_from_text(output_text):
-    """Fallback: count tool calls from plain text output."""
-    patterns = [r"\bRead\b", r"\bGrep\b", r"\bGlob\b", r"\bBash\b",
-                r"Tool:", r"tool_use"]
-    count = 0
-    for pattern in patterns:
-        count += len(re.findall(pattern, output_text))
-    return count
+def _extract_model(data):
+    """Extract the model name from the JSON response."""
+    model_usage = data.get("modelUsage", {})
+    if model_usage:
+        return list(model_usage.keys())[0]
+    return "unknown"
 
 
 def is_retryable_error(error_str):
@@ -146,19 +135,13 @@ def is_retryable_error(error_str):
     return any(p in error_str.lower() for p in retryable_patterns)
 
 
-def build_command(question, model=None, output_format="json", max_turns=None):
-    """Build the claude CLI command with all flags."""
-    cmd = ["claude", "-p", question]
-
+def build_command(question, model=None, max_turns=None):
+    """Build the claude CLI command."""
+    cmd = ["claude", "-p", question, "--output-format", "json"]
     if model:
         cmd.extend(["--model", model])
-
-    if output_format:
-        cmd.extend(["--output-format", output_format])
-
     if max_turns:
         cmd.extend(["--max-turns", str(max_turns)])
-
     return cmd
 
 
@@ -174,14 +157,20 @@ def run_single_benchmark(question, tier, tier_dir, timeout, run_number,
         "model": model or "default",
         "response": "",
         "time_seconds": 0,
-        "tool_calls": 0,
-        "tokens_estimated": 0,
+        "num_turns": 0,
+        "cost_usd": 0,
+        "input_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "duration_api_ms": 0,
+        "stop_reason": "",
         "timed_out": False,
         "error": None,
     }
 
-    cmd = build_command(question["question"], model=model,
-                        output_format="json", max_turns=max_turns)
+    cmd = build_command(question["question"], model=model, max_turns=max_turns)
 
     for attempt in range(max_retries + 1):
         start = time.time()
@@ -197,20 +186,19 @@ def run_single_benchmark(question, tier, tier_dir, timeout, run_number,
             result["time_seconds"] = round(elapsed, 2)
 
             # Parse structured JSON output
-            parsed = parse_json_response(proc.stdout)
+            parsed = parse_claude_json(proc.stdout)
             result["response"] = parsed["response"]
-
-            # Extract metrics from JSON if available
-            raw_json = parsed["raw_json"]
-            tool_calls = extract_tool_calls_from_json(raw_json)
-            if not tool_calls:
-                tool_calls = parse_tool_calls_from_text(proc.stdout + (proc.stderr or ""))
-            result["tool_calls"] = tool_calls
-
-            tokens = extract_tokens_from_json(raw_json)
-            if tokens is None:
-                tokens = estimate_tokens(result["response"], tool_calls)
-            result["tokens_estimated"] = tokens
+            result["num_turns"] = parsed["num_turns"]
+            result["cost_usd"] = parsed["cost_usd"]
+            result["input_tokens"] = parsed["input_tokens"]
+            result["cache_creation_tokens"] = parsed["cache_creation_tokens"]
+            result["cache_read_tokens"] = parsed["cache_read_tokens"]
+            result["output_tokens"] = parsed["output_tokens"]
+            result["total_tokens"] = parsed["total_tokens"]
+            result["duration_api_ms"] = parsed["duration_api_ms"]
+            result["stop_reason"] = parsed["stop_reason"]
+            if parsed["model"] != "unknown":
+                result["model"] = parsed["model"]
 
             # Check for rate-limit in stderr
             if proc.returncode != 0 and is_retryable_error(proc.stderr or ""):
@@ -232,7 +220,7 @@ def run_single_benchmark(question, tier, tier_dir, timeout, run_number,
                 stdout = e.stdout.decode() if isinstance(e.stdout, bytes) else e.stdout
             result["response"] = stdout
             result["error"] = "timeout"
-            return result  # Timeouts are data, NOT retried
+            return result
 
         except Exception as e:
             elapsed = time.time() - start
@@ -253,9 +241,9 @@ def main():
     parser = argparse.ArgumentParser(description="Run Claude Code benchmark")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--model", default=None,
-                        help="Claude model to use (e.g., sonnet, opus). Default: CLI default")
+                        help="Claude model to use (e.g., sonnet, opus)")
     parser.add_argument("--max-turns", type=int, default=None,
-                        help="Max tool-use turns per query (cost safety net)")
+                        help="Max tool-use turns per query")
     parser.add_argument("--dry-run", action="store_true",
                         help="Print commands without executing")
     parser.add_argument("--max-tier", type=int, default=None,
@@ -285,11 +273,10 @@ def main():
                 for r in range(1, repetitions + 1):
                     tier_dir = config["benchmark"]["cwd_template"].format(tier=tier)
                     cmd = build_command(q["question"][:50] + "...", model=args.model,
-                                        output_format="json", max_turns=args.max_turns)
+                                        max_turns=args.max_turns)
                     print(f"  [DRY RUN] {' '.join(cmd)} cwd={tier_dir} (run {r})")
         return
 
-    # Confirmation
     if not args.yes:
         print(f"Estimated worst-case runtime: {total_runs * 5 // 60} minutes")
         confirm = input("Proceed? [y/N] ")
@@ -297,6 +284,7 @@ def main():
             print("Aborted.")
             return
 
+    total_cost = 0.0
     run_count = 0
     for tier in tiers:
         tier_dir = Path(config["benchmark"]["cwd_template"].format(tier=tier))
@@ -318,10 +306,14 @@ def main():
                 filename = f"tier_{tier}_{q['id']}_run{r}.json"
                 with open(output_dir / filename, "w") as f:
                     json.dump(result, f, indent=2)
+
+                total_cost += result.get("cost_usd", 0)
                 status = "TIMEOUT" if result["timed_out"] else ("ERROR" if result["error"] else "OK")
-                print(f"{status} ({result['time_seconds']}s, {result['tool_calls']} calls, ~{result['tokens_estimated']} tokens)")
+                print(f"{status} ({result['time_seconds']}s, {result['num_turns']} turns, "
+                      f"{result['total_tokens']} tokens, ${result['cost_usd']:.4f})")
 
     print(f"\nDone! {run_count} results saved to {output_dir}")
+    print(f"Total cost: ${total_cost:.4f}")
 
 
 if __name__ == "__main__":

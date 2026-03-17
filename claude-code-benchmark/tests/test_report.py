@@ -21,7 +21,8 @@ def test_scorecard_chart_creates_file(tmp_path):
         "accuracy": [1.0, 0.8],
         "median_time_seconds": [3.0, 10.0],
         "total_tokens": [5000, 20000],
-        "total_tool_calls": [10, 40],
+        "total_turns": [10, 40],
+        "total_cost_usd": [0.50, 2.10],
         "timeout_count": [0, 1],
     })
     output_path = tmp_path / "scorecard.png"
