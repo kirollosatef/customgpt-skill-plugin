@@ -507,7 +507,8 @@ def build_tier(tier_size, templates, config, ground_truth, seed=42):
     # Shuffle all emails together
     rng.shuffle(emails)
 
-    return emails
+    # Truncate to exact tier size (pattern minimums can overshoot for tiny tiers)
+    return emails[:tier_size]
 
 
 # ---------------------------------------------------------------------------
