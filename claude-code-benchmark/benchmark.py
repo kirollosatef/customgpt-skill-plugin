@@ -250,6 +250,10 @@ def main():
                         help="Start from this tier size (skip smaller tiers)")
     parser.add_argument("--max-tier", type=int, default=None,
                         help="Stop after this tier size")
+    parser.add_argument("--cwd-template", default=None,
+                        help="Override cwd template (e.g., emails_pdf/tier_{tier}/)")
+    parser.add_argument("--output-dir", default=None,
+                        help="Override output directory for raw results")
     parser.add_argument("--yes", "-y", action="store_true",
                         help="Skip confirmation prompt")
     args = parser.parse_args()
@@ -258,7 +262,8 @@ def main():
     questions = load_questions()
     tiers = config["tiers"]
     repetitions = config["benchmark"]["repetitions"]
-    output_dir = Path("results/raw")
+    cwd_template = args.cwd_template or config["benchmark"]["cwd_template"]
+    output_dir = Path(args.output_dir or "results/raw")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.min_tier:
@@ -275,7 +280,7 @@ def main():
         for tier in tiers:
             for q in questions:
                 for r in range(1, repetitions + 1):
-                    tier_dir = config["benchmark"]["cwd_template"].format(tier=tier)
+                    tier_dir = cwd_template.format(tier=tier)
                     cmd = build_command(q["question"][:50] + "...", model=args.model,
                                         max_turns=args.max_turns)
                     print(f"  [DRY RUN] {' '.join(cmd)} cwd={tier_dir} (run {r})")
@@ -291,7 +296,7 @@ def main():
     total_cost = 0.0
     run_count = 0
     for tier in tiers:
-        tier_dir = Path(config["benchmark"]["cwd_template"].format(tier=tier))
+        tier_dir = Path(cwd_template.format(tier=tier))
         timeout = get_timeout(tier, config)
         print(f"\n--- Tier {tier} (timeout: {timeout}s, model: {model_str}) ---")
 
