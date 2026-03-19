@@ -66,7 +66,7 @@ def parse_claude_json(stdout):
 
 def run_single(question, cwd, model, timeout):
     """Run a single claude -p query with RAG plugin available."""
-    prompt = f"Use the CustomGPT RAG plugin (/query-agent) to answer this question. Do NOT search files manually. Question: {question}"
+    prompt = f"Use /ask-agent to answer: {question}"
 
     cmd = ["claude", "-p", prompt,
            "--output-format", "json",
